@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.3.post1/vllm/model_executor/layers/vocab_parallel_embedding.py
 
+import itertools
 import logging
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
@@ -22,7 +23,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.communicator import get_attn_tp_context
 from sglang.srt.layers.dp_attention import (
-    attn_tp_all_reduce,
+    get_attention_tp_group,
     get_attention_tp_rank,
     get_attention_tp_size,
     is_allocation_symmetric,
@@ -49,6 +50,8 @@ _is_cpu = is_cpu()
 _is_npu = is_npu()
 
 logger = logging.getLogger(__name__)
+
+_BYTEPS_EMBEDDING_NAME_COUNTER = itertools.count()
 
 
 def pad_vocab_size(vocab_size: int, pad_to: int = DEFAULT_VOCAB_PADDING_SIZE) -> int:
@@ -215,6 +218,14 @@ class VocabParallelEmbedding(torch.nn.Module):
     ):
         super().__init__()
         self.quant_config = quant_config
+        self.prefix = prefix
+        if prefix:
+            self.all_reduce_logical_name = f"embedding.{prefix}.all_reduce"
+        else:
+            counter = next(_BYTEPS_EMBEDDING_NAME_COUNTER)
+            self.all_reduce_logical_name = (
+                f"embedding.{self.__class__.__name__}.{counter:06d}.all_reduce"
+            )
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
@@ -495,10 +506,16 @@ class VocabParallelEmbedding(torch.nn.Module):
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
             if not get_attn_tp_context().input_scattered:
                 if self.use_attn_tp_group:
-                    output_parallel = attn_tp_all_reduce(output_parallel)
+                    output_parallel = get_attention_tp_group().all_reduce(
+                        output_parallel,
+                        logical_name=f"attn_tp.{self.all_reduce_logical_name}",
+                    )
                 else:
                     # Reduce across all the model parallel GPUs.
-                    output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+                    output_parallel = tensor_model_parallel_all_reduce(
+                        output_parallel,
+                        logical_name=f"tp.{self.all_reduce_logical_name}",
+                    )
         return output_parallel
 
     def extra_repr(self) -> str:

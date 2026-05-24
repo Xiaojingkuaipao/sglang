@@ -556,7 +556,87 @@ class GroupCoordinator:
             with maybe_pynccl_context, maybe_pymscclpp_context:
                 yield graph_capture_context
 
-    def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+    def _is_cuda_graph_capturing(self) -> bool:
+        try:
+            return bool(torch.cuda.is_current_stream_capturing())
+        except Exception:
+            return False
+
+    def _byteps_all_reduce_error(self, reason: str) -> RuntimeError:
+        return RuntimeError(
+            "--use-byteps-all-reduce requires model-path All-Reduce to use "
+            "BytePS and does not allow fallback to SGLang/NCCL/custom "
+            f"All-Reduce. {reason}"
+        )
+
+    def _default_byteps_logical_name(self, input_: torch.Tensor) -> str:
+        shape = "x".join(str(dim) for dim in input_.shape) or "scalar"
+        dtype = str(input_.dtype).replace("torch.", "")
+        return f"generic.{dtype}.{shape}"
+
+    def _byteps_all_reduce_or_raise(
+        self,
+        input_: torch.Tensor,
+        logical_name: Optional[str],
+    ) -> torch.Tensor:
+        if is_in_piecewise_cuda_graph():
+            raise self._byteps_all_reduce_error(
+                "BytePS phase 1 does not support piecewise CUDA graph capture; "
+                "disable it with --disable-piecewise-cuda-graph."
+            )
+        if self._is_cuda_graph_capturing():
+            raise self._byteps_all_reduce_error(
+                "BytePS phase 1 does not support CUDA graph capture; disable it "
+                "with --disable-cuda-graph."
+            )
+        if input_.is_cpu or not input_.is_cuda:
+            raise self._byteps_all_reduce_error(
+                f"BytePS requires a CUDA tensor, got device={input_.device}."
+            )
+        if not input_.is_contiguous():
+            raise self._byteps_all_reduce_error(
+                "BytePS requires a contiguous tensor; make the model-path "
+                "All-Reduce input contiguous before reducing."
+            )
+        if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
+            raise self._byteps_all_reduce_error(
+                "The HPU communicator path is active; BytePS All-Reduce only "
+                "supports CUDA tensors in phase 1."
+            )
+        if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
+            raise self._byteps_all_reduce_error(
+                "The XPU communicator path is active; BytePS All-Reduce only "
+                "supports CUDA tensors in phase 1."
+            )
+        if self.npu_communicator is not None and not self.npu_communicator.disabled:
+            raise self._byteps_all_reduce_error(
+                "The NPU communicator path is active; BytePS All-Reduce only "
+                "supports CUDA tensors in phase 1."
+            )
+        if self.is_symmetric_memory_enabled():
+            raise self._byteps_all_reduce_error(
+                "The symmetric memory path is active; disable symmetric memory "
+                "when using --use-byteps-all-reduce."
+            )
+
+        from sglang.srt.distributed.byteps_collectives import byteps_allreduce_inplace
+
+        name = logical_name or self._default_byteps_logical_name(input_)
+        if _ENABLE_BYTEPS_ALL_REDUCE_DEBUG:
+            logger.debug(
+                "Routing All-Reduce to BytePS: group=%s name=%s shape=%s dtype=%s",
+                self.unique_name,
+                name,
+                tuple(input_.shape),
+                input_.dtype,
+            )
+        return byteps_allreduce_inplace(input_, self, name)
+
+    def all_reduce(
+        self,
+        input_: torch.Tensor,
+        logical_name: Optional[str] = None,
+    ) -> torch.Tensor:
         """
         User-facing all-reduce function before we actually call the
         all-reduce operation.
@@ -574,6 +654,9 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+
+        if _ENABLE_BYTEPS_ALL_REDUCE:
+            return self._byteps_all_reduce_or_raise(input_, logical_name)
 
         if input_.is_cpu:
             if is_shm_available(input_.dtype, self.world_size, self.local_size):
@@ -642,6 +725,13 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+
+        if _ENABLE_BYTEPS_ALL_REDUCE:
+            raise self._byteps_all_reduce_error(
+                "quant_all_reduce() is not supported by BytePS All-Reduce phase 1; "
+                "disable quantized communication or launch without "
+                "--use-byteps-all-reduce."
+            )
 
         if self.npu_communicator is not None and not self.npu_communicator.disabled:
             return self.npu_communicator.quant_all_reduce(input_)
@@ -1577,6 +1667,8 @@ def graph_capture(stream: Optional[torch.cuda.Stream] = None):
 logger = logging.getLogger(__name__)
 
 _ENABLE_CUSTOM_ALL_REDUCE = True
+_ENABLE_BYTEPS_ALL_REDUCE = False
+_ENABLE_BYTEPS_ALL_REDUCE_DEBUG = False
 _ENABLE_MSCCLPP_ALL_REDUCE = False
 _ENABLE_TORCH_SYMM_MEM_ALL_REDUCE = False
 
@@ -1584,6 +1676,12 @@ _ENABLE_TORCH_SYMM_MEM_ALL_REDUCE = False
 def set_custom_all_reduce(enable: bool):
     global _ENABLE_CUSTOM_ALL_REDUCE
     _ENABLE_CUSTOM_ALL_REDUCE = enable
+
+
+def set_byteps_all_reduce(enable: bool, debug: bool = False):
+    global _ENABLE_BYTEPS_ALL_REDUCE, _ENABLE_BYTEPS_ALL_REDUCE_DEBUG
+    _ENABLE_BYTEPS_ALL_REDUCE = enable
+    _ENABLE_BYTEPS_ALL_REDUCE_DEBUG = debug
 
 
 def set_mscclpp_all_reduce(enable: bool):

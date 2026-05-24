@@ -49,6 +49,8 @@ if TYPE_CHECKING:
         QuantizeMethodBase,
     )
 
+_BYTEPS_LINEAR_NAME_COUNTER = itertools.count()
+
 _is_hip = is_hip()
 _disable_hip_linear_quant = _is_hip and get_bool_env_var(
     "SGLANG_ROCM_DISABLE_LINEARQUANT"
@@ -167,6 +169,14 @@ class LinearBase(torch.nn.Module):
         super().__init__()
 
         # Keep input parameters
+        self.prefix = prefix
+        if prefix:
+            self.all_reduce_logical_name = f"linear.{prefix}.all_reduce"
+        else:
+            counter = next(_BYTEPS_LINEAR_NAME_COUNTER)
+            self.all_reduce_logical_name = (
+                f"linear.{self.__class__.__name__}.{counter:06d}.all_reduce"
+            )
         self.input_size = input_size
         self.output_size = output_size
         self.skip_bias_add = skip_bias_add
@@ -1542,7 +1552,10 @@ class RowParallelLinear(LinearBase):
 
         if self.reduce_results and self.tp_size > 1 and not skip_all_reduce:
             if self.use_dp_attention_reduce:
-                output = get_attention_tp_group().all_reduce(output_parallel)
+                output = get_attention_tp_group().all_reduce(
+                    output_parallel,
+                    logical_name=f"attn_tp.{self.all_reduce_logical_name}",
+                )
             else:
                 quantize_communications = (
                     (
@@ -1555,7 +1568,10 @@ class RowParallelLinear(LinearBase):
                 if quantize_communications:
                     output = tensor_model_parallel_quant_all_reduce(output_parallel)
                 else:
-                    output = tensor_model_parallel_all_reduce(output_parallel)
+                    output = tensor_model_parallel_all_reduce(
+                        output_parallel,
+                        logical_name=f"tp.{self.all_reduce_logical_name}",
+                    )
         else:
             output = output_parallel
 

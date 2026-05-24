@@ -75,6 +75,7 @@ from sglang.srt.distributed import (
     get_world_group,
     init_distributed_environment,
     initialize_model_parallel,
+    set_byteps_all_reduce,
     set_custom_all_reduce,
     set_mscclpp_all_reduce,
     set_torch_symm_mem_all_reduce,
@@ -1226,6 +1227,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 self.server_args.host or "127.0.0.1", self.dist_port
             ).to_tcp()
         set_custom_all_reduce(not self.server_args.disable_custom_all_reduce)
+        set_byteps_all_reduce(
+            self.server_args.use_byteps_all_reduce,
+            self.server_args.byteps_all_reduce_debug,
+        )
         set_mscclpp_all_reduce(self.server_args.enable_mscclpp)
         set_torch_symm_mem_all_reduce(self.server_args.enable_torch_symm_mem)
 
@@ -1249,6 +1254,15 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     )
 
             # Only initialize the distributed environment on the target model worker.
+            if self.server_args.use_byteps_all_reduce:
+                local_size = self.tp_size * self.pp_size
+                os.environ.setdefault("BYTEPS_LOCAL_RANK", str(self.gpu_id))
+                os.environ.setdefault("BYTEPS_LOCAL_SIZE", str(local_size))
+                os.environ.setdefault("DMLC_ROLE", "worker")
+                os.environ.setdefault("DMLC_WORKER_ID", "0")
+                os.environ.setdefault("DMLC_NUM_WORKER", "1")
+                os.environ.setdefault("DMLC_NUM_SERVER", "0")
+
             init_distributed_environment(
                 backend=backend,
                 world_size=self.tp_size * self.pp_size,
@@ -1270,6 +1284,16 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 enable_symm_mem=self.server_args.enable_symm_mem,
                 recovered_rank=self.server_args.elastic_ep_rejoin,
             )
+            if self.server_args.use_byteps_all_reduce:
+                from sglang.srt.distributed.byteps_collectives import (
+                    initialize_byteps_for_sglang,
+                )
+
+                initialize_byteps_for_sglang(
+                    local_rank=self.gpu_id,
+                    local_size=self.tp_size * self.pp_size,
+                    debug=self.server_args.byteps_all_reduce_debug,
+                )
             initialize_dp_attention(
                 server_args=self.server_args,
                 model_config=self.model_config,
@@ -3419,7 +3443,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if forward_batch.global_num_tokens_cpu is not None:
             forward_batch.prepare_mlp_sync_batch(self)
         else:
-            forward_batch.prepare_attn_tp_scatter_input(self)
+            forward_batch.prepare_attn_tp_scatter_input(self) # 让不同的tp rank 拿到后续自己要处理的分片
 
         # Normalize num_token_non_padded to be local to this attention TP rank if needed.
         if (
@@ -3430,7 +3454,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         ):
             forward_batch.adjust_num_token_non_padded_for_attn_tp(
                 server_args=self.server_args,
-            )
+            ) 
 
         # Use precomputed SWA cache location
         if forward_batch.out_cache_loc_swa is not None:
